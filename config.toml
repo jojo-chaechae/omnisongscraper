@@ -1,0 +1,20 @@
+[server]
+host = "0.0.0.0"
+port = 8765
+
+[library]
+directory = "/home/jonas/Big_Store/Music/library"
+
+[downloads]
+max_concurrent = 4
+tmp_dir = "/tmp/omnisongscraper"
+yt_timeout = 600
+spotdl_timeout = 600
+
+[spotify]
+# Credentials are read from the spotdl config file below (single source of truth).
+config_file = "~/.config/spotdl/config.json"
+
+[musicbrainz]
+# MusicBrainz requires a contact email in the User-Agent string.
+user_agent_email = "omnisongscraper@localhost"

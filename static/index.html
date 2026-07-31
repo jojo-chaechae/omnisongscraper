@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>omnisongscraper</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>omnisongscraper</h1>
+  <nav>
+    <button id="nav-search" class="nav-btn active">Search</button>
+    <button id="nav-jobs" class="nav-btn">Jobs <span id="jobs-badge" class="badge hidden"></span></button>
+  </nav>
+</header>
+
+<main>
+  <section id="view-search">
+    <div class="search-row">
+      <input id="search-input" type="search" placeholder="Search songs… (YouTube Music + Spotify)" autocomplete="off">
+      <span id="search-status" class="muted"></span>
+    </div>
+    <div id="result-actions" class="hidden">
+      <button id="import-selected" class="btn primary">Import selected</button>
+    </div>
+    <div id="results" class="grid"></div>
+  </section>
+
+  <section id="view-jobs" class="hidden">
+    <div id="job-list"></div>
+    <div id="job-detail" class="hidden"></div>
+  </section>
+</main>
+
+<div id="player" class="hidden">
+  <button id="player-close">✕</button>
+  <div id="player-info" class="player-info"></div>
+  <audio id="audio" controls></audio>
+</div>
+
+<template id="tmpl-card">
+  <article class="card">
+    <div class="card-cover"><img alt=""><span class="source-badge"></span></div>
+    <div class="card-body">
+      <div class="card-title"></div>
+      <div class="card-artist muted"></div>
+      <div class="card-meta muted"></div>
+      <div class="card-actions">
+        <button class="btn play">▶ Preview</button>
+        <button class="btn primary import">⬇ Import</button>
+        <label class="chk"><input type="checkbox"><span>sel</span></label>
+      </div>
+    </div>
+  </article>
+</template>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
