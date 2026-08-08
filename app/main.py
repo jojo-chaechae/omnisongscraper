@@ -21,6 +21,14 @@ from .preview import iter_ytdl_stream, resolve_stream_url, validate_stream
 
 app = FastAPI(title="omnisongscraper")
 
+
+@app.middleware("http")
+async def no_cache(request, call_next):
+    """Force revalidation so browsers never serve stale HTML/JS after an update."""
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
 STATIC = PROJECT_ROOT / "static"
 
 # ---------------------------------------------------------------------------
