@@ -521,6 +521,16 @@ document.addEventListener("change", (e) => {
 // Polling
 // ---------------------------------------------------------------------------
 
+// Deep-link support: ?q=... auto-runs a search on load (e.g. opened from
+// outside with the currently playing song). Not reactive to later URL edits —
+// just a one-shot seed on page load.
+const urlParams = new URLSearchParams(location.search);
+const urlQ = urlParams.get("q");
+if (urlQ) {
+  el.searchInput.value = urlQ;
+  runSearch();
+}
+
 setInterval(() => {
   pollJobs();
   if (state.view === "jobs" && state.currentJobId != null) {
