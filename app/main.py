@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import download, library, search as search_mod, tagging
 from .config import PORT, HOST, MAX_CONCURRENT, PROJECT_ROOT, LIBRARY_DIR
-from .preview import iter_ytdl_stream, resolve_stream_url
+from .preview import iter_ytdl_stream, resolve_stream_url, validate_stream
 
 app = FastAPI(title="omnisongscraper")
 
@@ -68,6 +68,8 @@ class Job:
     tracks: list = field(default_factory=list)
     state: str = "queued"
     created_at: float = field(default_factory=time.time)
+    # Auto-decision for tracks with no MB match: "source" | "skip" | None
+    fallback_policy: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -75,6 +77,7 @@ class Job:
             "name": self.name,
             "state": self.state,
             "created_at": self.created_at,
+            "fallback_policy": self.fallback_policy,
             "tracks": [t.to_dict() for t in self.tracks],
         }
 
@@ -95,10 +98,10 @@ def _job_summary(job: Job) -> dict:
 # Track worker
 # ---------------------------------------------------------------------------
 
-async def _process_track(job_id: int, track: Track) -> None:
+async def _process_track(job_id: int, job: Job, track: Track) -> None:
     try:
         async with _sem:
-            await _run_track(job_id, track)
+            await _run_track(job, track)
     except asyncio.CancelledError:
         track.state = "error"
         track.error = "cancelled"
@@ -110,13 +113,13 @@ async def _process_track(job_id: int, track: Track) -> None:
         print(f"#{job_id} track {track.id} error: {e}", flush=True)
 
 
-async def _run_track(job_id: int, track: Track) -> None:
-    staging = download.make_staging(job_id, track.id)
+async def _run_track(job: Job, track: Track) -> None:
+    staging = download.make_staging(job.id, track.id)
     opus: Path | None = None
     try:
         track.state = "downloading"
         track.message = "Downloading audio"
-        opus = await asyncio.to_thread(download.download, track.url, staging)
+        opus = await asyncio.to_thread(download.download, track.url, staging, track.source)
 
         track.state = "tagging"
         track.message = "Resolving on MusicBrainz"
@@ -125,21 +128,46 @@ async def _run_track(job_id: int, track: Track) -> None:
         chosen = resolution["chosen"]
         track.mb_candidates = candidates
 
-        if chosen is None and candidates:
-            track.state = "awaiting_mb"
-            track.message = "Ambiguous MusicBrainz match — pick a release"
-            await track.event.wait()
-            decision = track.decision or {}
-            action = decision.get("action")
-            if action == "mb":
-                chosen = decision.get("candidate")
-            elif action == "skip":
-                track.state = "skipped"
-                track.message = "Skipped by user"
-                return
-            else:  # "source"
-                chosen = None
-            track.mb_candidates = candidates
+        if chosen is None:
+            if candidates:
+                track.event.clear()
+                track.state = "awaiting_mb"
+                track.message = "Ambiguous MusicBrainz match — pick a release"
+                await track.event.wait()
+                decision = track.decision or {}
+                action = decision.get("action")
+                if action == "mb":
+                    chosen = decision.get("candidate")
+                elif action == "skip":
+                    track.state = "skipped"
+                    track.message = "Skipped by user"
+                    return
+                else:  # "source"
+                    chosen = None
+                track.mb_candidates = candidates
+            else:
+                # MusicBrainz found nothing — require confirmation before
+                # importing with untrusted source metadata, unless the user
+                # already set a policy for the whole job.
+                policy = job.fallback_policy
+                if policy == "skip":
+                    track.state = "skipped"
+                    track.message = "Skipped (no MB match)"
+                    return
+                if policy != "source":
+                    track.event.clear()
+                    track.state = "awaiting_mb"
+                    track.message = "No MusicBrainz match — confirm source metadata"
+                    await track.event.wait()
+                    decision = track.decision or {}
+                    action = decision.get("action")
+                    if action == "mb":
+                        chosen = decision.get("candidate")
+                    elif action == "skip":
+                        track.state = "skipped"
+                        track.message = "Skipped by user"
+                        return
+                    # "source" (or anything else) → proceed with source metadata
 
         if chosen:
             track.mb_match = True
@@ -171,20 +199,21 @@ async def _run_track(job_id: int, track: Track) -> None:
         conflict_path = dest if dest.exists() else (existing[0] if existing else None)
 
         if conflict_path:
-            track.state = "awaiting_conflict"
-            track.message = "Already in library — resolve conflict"
             track.conflict = {
                 "path": str(conflict_path),
                 "dest": str(dest),
                 "new_size": opus.stat().st_size if opus.exists() else 0,
                 "existing": library.read_tags(conflict_path) if conflict_path.exists() else {},
             }
+            track.event.clear()
+            track.state = "awaiting_conflict"
+            track.message = "Already in library — resolve conflict"
             await track.event.wait()
             decision = track.decision or {}
             action = decision.get("action", "keep")
             if action == "replace":
                 conflict_path.unlink(missing_ok=True)
-                dest, _ = await asyncio.to_thread(library.import_opus, opus, tags, cover, f"job{job_id}")
+                dest, _ = await asyncio.to_thread(library.import_opus, opus, tags, cover, f"job{job.id}")
             elif action == "skip":
                 track.state = "skipped"
                 track.message = "Skipped by user"
@@ -197,7 +226,7 @@ async def _run_track(job_id: int, track: Track) -> None:
                 return
         else:
             dest, _ = await asyncio.to_thread(
-                library.import_opus, opus, tags, cover, f"job{job_id}")
+                library.import_opus, opus, tags, cover, f"job{job.id}")
 
         track.state = "done"
         track.message = "Imported"
@@ -209,7 +238,7 @@ async def _run_track(job_id: int, track: Track) -> None:
             "tracknumber": tags.get("tracknumber", ""),
             "mb_match": track.mb_match,
         }
-        print(f"#{job_id} track {track.id} done → {track.result['path']}", flush=True)
+        print(f"#{job.id} track {track.id} done → {track.result['path']}", flush=True)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -217,7 +246,7 @@ async def _run_track(job_id: int, track: Track) -> None:
 
 async def _run_job(job: Job) -> None:
     job.state = "running"
-    await asyncio.gather(*[_process_track(job.id, t) for t in job.tracks])
+    await asyncio.gather(*[_process_track(job.id, job, t) for t in job.tracks])
     job.state = "done"
 
 
@@ -251,6 +280,19 @@ async def api_search(q: str = "", limit: int = 15):
     return {"results": results}
 
 
+@app.get("/api/mb-search")
+async def api_mb_search(title: str = "", artist: str = "", album: str = "",
+                        track_number: str = "", year: str = ""):
+    """Manual MusicBrainz search for the no-match resolution flow."""
+    source = {"title": title, "artist": artist, "album": album or None,
+              "track_number": int(track_number) if track_number.isdigit() else None,
+              "year": year or None}
+    if not source["title"]:
+        raise HTTPException(400, "title required")
+    candidates = await asyncio.to_thread(tagging.relaxed_search, source)
+    return {"candidates": candidates}
+
+
 @app.get("/api/preview")
 async def api_preview(url: str = "", title: str = "", artist: str = ""):
     url = url.strip()
@@ -259,8 +301,27 @@ async def api_preview(url: str = "", title: str = "", artist: str = ""):
     stream_url, content_type = await asyncio.to_thread(
         resolve_stream_url, url, title, artist)
     if not stream_url:
-        raise HTTPException(404, "No playable stream found for this track")
+        raise HTTPException(404, "No playable stream found — no matching YouTube Music video")
     return StreamingResponse(iter_ytdl_stream(stream_url), media_type=content_type)
+
+
+@app.get("/api/preview-info")
+async def api_preview_info(url: str = "", title: str = "", artist: str = ""):
+    """Resolve + validate a preview stream without streaming it.
+
+    Returns {ok, reason} so the UI can show why a preview is unavailable
+    before the audio element even tries to load.
+    """
+    url = url.strip()
+    if not url:
+        raise HTTPException(400, "url required")
+    stream_url, _ = await asyncio.to_thread(resolve_stream_url, url, title, artist)
+    if not stream_url:
+        return {"ok": False, "reason": "No matching YouTube Music video found"}
+    err = await asyncio.to_thread(validate_stream, stream_url)
+    if err:
+        return {"ok": False, "reason": f"Unavailable on YouTube: {err}"}
+    return {"ok": True, "reason": ""}
 
 
 @app.post("/api/import")
@@ -331,6 +392,18 @@ async def api_resolve(job_id: int, payload: dict):
             track.decision = {"action": "mb", "candidate": cand}
         elif action in ("source", "skip"):
             track.decision = {"action": action}
+            if decision.get("apply_all"):
+                # Auto-apply this decision to every remaining track that
+                # ends up without a MusicBrainz match — including ones
+                # already paused waiting for confirmation.
+                job.fallback_policy = action
+                for other in job.tracks:
+                    if (other.id != track.id
+                            and other.state == "awaiting_mb"
+                            and not other.mb_candidates
+                            and other.decision is None):
+                        other.decision = {"action": action}
+                        other.event.set()
         else:
             raise HTTPException(400, "invalid action for mb resolution")
     else:

@@ -16,6 +16,10 @@ MAX_CONCURRENT = _cfg["downloads"]["max_concurrent"]
 TMP_BASE = Path(_cfg["downloads"]["tmp_dir"])
 YT_TIMEOUT = _cfg["downloads"]["yt_timeout"]
 SPOTDL_TIMEOUT = _cfg["downloads"]["spotdl_timeout"]
+COOKIES_FROM_BROWSER = (_cfg["downloads"].get("cookies_from_browser") or "").strip()
+_raw_cookie_file = (_cfg["downloads"].get("cookies_file") or "").strip()
+COOKIES_FILE = Path(_raw_cookie_file).expanduser() if _raw_cookie_file else None
+JS_RUNTIMES = (_cfg["downloads"].get("js_runtimes") or "").strip()
 MB_EMAIL = _cfg["musicbrainz"]["user_agent_email"]
 
 

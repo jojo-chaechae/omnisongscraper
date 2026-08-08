@@ -8,6 +8,7 @@ const state = {
   selected: new Set(),
   jobs: [],
   currentJobId: null,
+  lastJob: null, // last rendered job detail (click handlers resolve against this)
   playingKey: null,
 };
 
@@ -144,16 +145,34 @@ el.importSelected.addEventListener("click", () => {
   importTracks(tracks);
 });
 
-function playPreview(card, r) {
+async function playPreview(card, r) {
   const key = `${r.source}:${r.url}`;
   state.playingKey = key;
   el.player.classList.remove("hidden");
   el.playerInfo.textContent = `${r.title} — ${r.artist}`;
-  el.audio.src = `/api/preview?url=${encodeURIComponent(r.url)}&title=${encodeURIComponent(r.title)}&artist=${encodeURIComponent(r.artist)}`;
+  const params = `url=${encodeURIComponent(r.url)}&title=${encodeURIComponent(r.title)}&artist=${encodeURIComponent(r.artist)}`;
+  try {
+    const res = await fetch(`/api/preview-info?${params}`);
+    const info = await res.json();
+    if (!info.ok) {
+      el.playerInfo.textContent = `Preview unavailable: ${info.reason}`;
+      return;
+    }
+  } catch {
+    el.playerInfo.textContent = "Preview unavailable — server unreachable";
+    return;
+  }
+  el.audio.src = `/api/preview?${params}`;
   el.audio.play().catch(() => {});
   document.querySelectorAll(".card.playing").forEach((c) => c.classList.remove("playing"));
   card.classList.add("playing");
 }
+
+el.audio.addEventListener("error", () => {
+  if (state.playingKey) {
+    el.playerInfo.textContent = "Preview failed mid-stream — see server log";
+  }
+});
 
 el.playerClose.addEventListener("click", () => {
   el.audio.pause();
@@ -170,6 +189,7 @@ async function importTracks(tracks) {
     url: t.url,
     title: t.title,
     artist: t.artist,
+    artists: t.artists || [],
     album: t.album,
     album_artist: t.album_artist,
     track_number: t.track_number,
@@ -266,9 +286,12 @@ async function openJob(id, silent = false) {
 }
 
 let candSelection = {}; // track_id -> selected candidate index
+let manualCands = {}; // track_id -> candidates from manual MB search
+let manualSearchState = {}; // track_id -> "idle" | "searching" | "error" | "empty"
 let conflictSelection = {}; // track_id -> action
 
 function renderJobDetail(job) {
+  state.lastJob = job;
   el.jobDetail.classList.remove("hidden");
   const allDone = job.tracks.every((t) => ["done", "error", "skipped"].includes(t.state));
   el.jobDetail.innerHTML = `
@@ -296,7 +319,7 @@ function trackHtml(job, t) {
     extra = conflictSection(job, t);
   }
   const err = t.error ? `<div class="err">${esc(t.error)}</div>` : "";
-  const dest = t.result ? `<div class="dest">${esc(t.result.path)}</div>` : "";
+  const dest = t.result ? `<div class="dest">${esc(t.result.path)}${t.result.mb_match ? "" : ' <span style="color:var(--warn)">(no MB match — source metadata)</span>'}</div>` : "";
   return `
     <div class="track-row" data-track="${esc(t.id)}">
       <div class="row1">
@@ -310,6 +333,51 @@ function trackHtml(job, t) {
 
 function mbSection(job, t) {
   const cands = t.mb_candidates || [];
+  if (!cands.length) {
+    const manual = manualCands[t.id] || [];
+    const st = manualSearchState[t.id] || "idle";
+    let searchRow = "";
+    if (st === "searching") {
+      searchRow = `<p class="muted" style="margin:6px 0">Searching MusicBrainz… (can take up to a minute)</p>`;
+    } else if (st === "error") {
+      searchRow = `<p class="err" style="margin:6px 0">MusicBrainz search failed.</p>
+        <button class="btn mb-apply" data-action="search" style="border-color:var(--err)">Retry search</button>`;
+    } else if (st === "empty") {
+      searchRow = `<p class="muted" style="margin:6px 0">No results found. You can still import with source metadata.</p>`;
+    } else if (!manual.length) {
+      searchRow = `
+      <button class="btn mb-apply" data-action="search" style="border-color:var(--info)">
+        Search MusicBrainz manually
+      </button>`;
+    }
+    const candList = manual.length ? `
+      ${manual.map((c, i) => `
+        <label class="cand-item ${(candSelection[t.id] ?? 0) === i ? "selected" : ""}" data-i="${i}">
+          <input type="radio" name="cand-${esc(t.id)}" ${(candSelection[t.id] ?? 0) === i ? "checked" : ""} style="margin-top:2px">
+          <div class="meta">
+            <div class="title">${esc(c.album)} <span class="muted">(${esc(c.date || "?")})</span></div>
+            <div class="sub">${esc(c.artist)} · ${esc(c.title)} · ${esc(c.format || "?")} · ${c.track_count || "?"} tracks${c.status ? " · " + esc(c.status) : ""} · score ${c.score}</div>
+          </div>
+        </label>`).join("")}
+      <div class="resolve-actions">
+        <button class="btn primary mb-apply" data-action="mb">Tag with selected</button>
+      </div>` : "";
+    return `
+    <div class="cand-list">
+      <h4>No MusicBrainz match — confirm import</h4>
+      <p class="muted" style="margin:6px 0">MusicBrainz couldn't find this track.
+        It will be imported with source metadata (${esc(t.source.title || "")} — ${esc(t.source.artist || "")}${t.source.album ? " · " + esc(t.source.album) : ""}).
+        ${job.fallback_policy ? `<span style="color:var(--warn)">Job policy: apply "${esc(job.fallback_policy)}" to all unmatched tracks.</span>` : ""}</p>
+      ${searchRow}
+      ${candList}
+      <div class="resolve-actions">
+        <button class="btn primary mb-apply" data-action="source">Import with source metadata</button>
+        <button class="btn mb-apply" data-action="source" data-apply-all="1">…and apply to all remaining</button>
+        <button class="btn mb-apply" data-action="skip">Skip track</button>
+        <button class="btn mb-apply" data-action="skip" data-apply-all="1">…skip all remaining</button>
+      </div>
+    </div>`;
+  }
   const selected = candSelection[t.id] ?? 0;
   const items = cands.map((c, i) => `
     <label class="cand-item ${i === selected ? "selected" : ""}" data-i="${i}">
@@ -384,14 +452,45 @@ document.addEventListener("click", async (e) => {
   const mbBtn = e.target.closest(".mb-apply");
   if (mbBtn) {
     const row = mbBtn.closest(".track-row");
-    const job = state.jobs.find((j) => j.id === state.currentJobId);
-    if (!job) return;
+    const job = state.lastJob;
+    if (!job || job.id !== state.currentJobId) return;
     const track = job.tracks.find((t) => t.id === row.dataset.track);
+    if (!track) return;
     const action = mbBtn.dataset.action;
+    if (action === "search") {
+      const params = new URLSearchParams({
+        title: track.source.title || "",
+        artist: track.source.artist || "",
+        album: track.source.album || "",
+        track_number: track.source.track_number || "",
+        year: track.source.year || "",
+      });
+      manualSearchState[track.id] = "searching";
+      openJob(job.id, true); // render "Searching…" immediately
+      fetch(`/api/mb-search?${params}`)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        })
+        .then((data) => {
+          manualCands[track.id] = data.candidates || [];
+          candSelection[track.id] = 0;
+          manualSearchState[track.id] = manualCands[track.id].length ? "idle" : "empty";
+        })
+        .catch(() => {
+          manualSearchState[track.id] = "error";
+        })
+        .finally(() => {
+          if (state.currentJobId === job.id) openJob(job.id, true);
+        });
+      return;
+    }
     let decision = { action };
+    if (mbBtn.dataset.applyAll) decision.apply_all = true;
     if (action === "mb") {
+      const pool = manualCands[track.id] || track.mb_candidates || [];
       const idx = candSelection[track.id] ?? 0;
-      decision.candidate = track.mb_candidates[idx];
+      decision.candidate = pool[idx];
     }
     await resolve(job.id, track.id, decision);
     return;
@@ -399,9 +498,10 @@ document.addEventListener("click", async (e) => {
   const cBtn = e.target.closest(".conflict-apply");
   if (cBtn) {
     const row = cBtn.closest(".track-row");
-    const job = state.jobs.find((j) => j.id === state.currentJobId);
-    if (!job) return;
+    const job = state.lastJob;
+    if (!job || job.id !== state.currentJobId) return;
     const track = job.tracks.find((t) => t.id === row.dataset.track);
+    if (!track) return;
     await resolve(job.id, track.id, { action: cBtn.dataset.action });
     return;
   }

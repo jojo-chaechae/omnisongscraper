@@ -79,6 +79,19 @@ def _join_artists(artists) -> str:
     return ", ".join(names) or "Unknown Artist"
 
 
+def _primary_artist(artists) -> str | None:
+    """First (primary) artist from a credit list — features must not become
+    the albumartist (Spotify's internal API lists them in album artists)."""
+    if not artists:
+        return None
+    first = artists[0]
+    if isinstance(first, str):
+        return first
+    if isinstance(first, dict) and first.get("name"):
+        return first["name"]
+    return None
+
+
 def _cover_url(thumbnails) -> str | None:
     if not thumbnails:
         return None
@@ -110,7 +123,7 @@ def search_ytmusic(query: str, limit: int = 15) -> list[TrackResult]:
             artist=_join_artists(artists),
             artists=[a.get("name") for a in artists if isinstance(a, dict) and a.get("name")],
             album=album.get("name"),
-            album_artist=album.get("artists") and _join_artists(album["artists"]),
+            album_artist=_primary_artist(album.get("artists")),
             year=str(r["year"]) if r.get("year") else None,
             duration=r.get("duration_seconds"),
             cover=_cover_url(r.get("thumbnails")),
@@ -177,7 +190,7 @@ def _ytm_album(browse_id: str) -> list[TrackResult]:
     data = ytm.get_album(browse_id) or {}
     out: list[TrackResult] = []
     artists = data.get("artists") or []
-    album_artist = _join_artists(artists)
+    album_artist = _primary_artist(artists) or _join_artists(artists)
     album = data.get("title") or data.get("name")
     cover = _cover_url(data.get("thumbnails"))
     year = str(data.get("year")) if data.get("year") else None
@@ -203,6 +216,40 @@ def _ytm_album(browse_id: str) -> list[TrackResult]:
     return out
 
 
+def search_ytmusic_videos(query: str, limit: int = 8) -> list[TrackResult]:
+    """YouTube (Music) video results — music videos, live sessions, covers.
+
+    Channel name/title are NOT authoritative metadata (covers, mislabels,
+    reuploads) — these are surfaced for browsing/preview only; import still
+    attempts MusicBrainz but will usually fall back to source metadata.
+    """
+    ytm = _get_ytm()
+    try:
+        results = ytm.search(query, filter="videos", limit=limit * 2)
+    except Exception:
+        return []
+    out: list[TrackResult] = []
+    for r in results:
+        vid = r.get("videoId")
+        if not vid:
+            continue
+        artists = r.get("artists") or []
+        title = r.get("title") or "Unknown"
+        out.append(TrackResult(
+            source="youtube",
+            title=title,
+            artist=_join_artists(artists),
+            artists=[a.get("name") for a in artists if isinstance(a, dict) and a.get("name")],
+            duration=r.get("duration_seconds"),
+            cover=_cover_url(r.get("thumbnails")),
+            url=f"https://music.youtube.com/watch?v={vid}",
+            video_id=vid,
+        ))
+        if len(out) >= limit:
+            break
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Spotify
 # ---------------------------------------------------------------------------
@@ -223,7 +270,7 @@ def _spf_search(query: str, limit: int = 15) -> list[TrackResult]:
             artist=_join_artists(artists),
             artists=[a.get("name") for a in artists if isinstance(a, dict) and a.get("name")],
             album=album.get("name"),
-            album_artist=_join_artists(album.get("artists") or []) if album.get("artists") else None,
+            album_artist=_primary_artist(album.get("artists")),
             year=_date_to_year(album.get("release_date") or album.get("date")),
             duration=(t.get("duration_ms") or 0) // 1000,
             cover=album.get("images") and album["images"][0].get("url"),
@@ -263,7 +310,7 @@ def _spf_track(track_id: str) -> TrackResult:
         artist=_join_artists(artists),
         artists=[a.get("name") for a in artists if isinstance(a, dict) and a.get("name")],
         album=album.get("name"),
-        album_artist=_join_artists(album.get("artists") or []) if album.get("artists") else None,
+        album_artist=_primary_artist(album.get("artists")),
         year=_date_to_year(album.get("release_date") or album.get("date")),
         duration=(t.get("duration_ms") or 0) // 1000,
         cover=album.get("images") and album["images"][0].get("url"),
@@ -283,7 +330,7 @@ def _spf_album(album_id: str) -> list[TrackResult]:
     except Exception:
         return []
     items = (album.get("tracks") or {}).get("items") or []
-    album_artist = _join_artists(album.get("artists") or [])
+    album_artist = _primary_artist(album.get("artists")) or _join_artists(album.get("artists") or [])
     album_name = album.get("name")
     cover = (album.get("images") or [{}])[0].get("url")
     year = _date_to_year(album.get("release_date") or album.get("date"))
@@ -363,16 +410,18 @@ def resolve_url(url: str) -> list[TrackResult]:
 # ---------------------------------------------------------------------------
 
 def search_all(query: str, limit: int = 15) -> list[dict]:
-    """Search both sources, merge, dedupe by normalized title+artist."""
+    """Search both sources plus YouTube videos, merge, dedupe by normalized
+    title+artist. Spotify/YTM songs win over videos on ties."""
     yt_results = search_ytmusic(query, limit=limit)
     sp_results = _spf_search(query, limit=limit)
+    video_results = search_ytmusic_videos(query, limit=max(4, limit // 2))
 
     merged: dict[tuple[str, str], TrackResult] = {}
     order: list[tuple[str, str]] = []
-    for tr in [*sp_results, *yt_results]:
+    for tr in [*sp_results, *yt_results, *video_results]:
         key = (norm(tr.title), norm(tr.artist))
         if key in merged:
-            continue  # Spotify preferred (listed first)
+            continue  # earlier sources preferred
         merged[key] = tr
         order.append(key)
     return [merged[k].to_dict() for k in order[:limit * 2]]

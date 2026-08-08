@@ -10,6 +10,15 @@ max_concurrent = 4
 tmp_dir = "/tmp/omnisongscraper"
 yt_timeout = 600
 spotdl_timeout = 600
+# Browser to source YouTube cookies from (yt-dlp --cookies-from-browser).
+# Needed to avoid YouTube's 429 bot-checks. Empty string disables.
+cookies_from_browser = "chromium"
+# Optional Netscape-format cookies file (yt-dlp --cookies). Takes precedence
+# over cookies_from_browser. Useful on machines with no logged-in browser.
+# cookies_file = "/home/jonas/Big_Store/Projects/omnisongscraper/cookies.txt"
+# JavaScript runtime for yt-dlp's YouTube n-challenge solver (e.g. "bun").
+# Required on machines without node/deno/bun auto-detectable on PATH.
+js_runtimes = ""
 
 [spotify]
 # Credentials are read from the spotdl config file below (single source of truth).

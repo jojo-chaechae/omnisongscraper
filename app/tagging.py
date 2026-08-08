@@ -75,13 +75,6 @@ def browse_releases(artist_mbid: str, limit: int = 100) -> dict:
     )
 
 
-def browse_recordings(artist_mbid: str, limit: int = 100) -> dict:
-    return _mb_call(
-        _get, "recording",
-        {"artist": artist_mbid, "limit": limit, "fmt": "json"},
-    )
-
-
 def get_release(release_id: str, includes: list[str]) -> dict:
     return _mb_call(
         _get, f"release/{release_id}",
@@ -179,6 +172,91 @@ def _enrich_candidate(rel: dict, rec: dict, score: int, meta: dict) -> dict | No
     }
 
 
+def relaxed_search(source: dict) -> list[dict]:
+    """Broader MB search for manual candidate picking when auto-resolve
+    found nothing. Merges all strategies with loose thresholds; the user
+    picks the entry to tag from.
+    """
+    title = source.get("title") or ""
+    artist = source.get("artist") or ""
+    album = source.get("album")
+    meta = source
+
+    candidates: list[dict] = []
+    seen: set[tuple] = set()
+
+    # 1. Search-based: title-only (loose) + artist+title exact
+    recordings: dict[str, dict] = {}
+    queries = []
+    if title:
+        queries.append(f'recording:"{_escape(title)}"')
+    if title and artist:
+        queries.append(f'artist:"{_escape(artist)}" AND recording:"{_escape(title)}"')
+    for query in queries:
+        try:
+            data = search_recordings(query, limit=25)
+        except Exception:
+            continue
+        for rec in data.get("recordings", []):
+            recordings.setdefault(rec["id"], rec)
+
+    n_title, n_artist = _norm(title), _norm(artist)
+    scored: list[tuple[int, dict, dict]] = []
+    for rec in recordings.values():
+        rec_title = _norm(rec.get("title") or "")
+        rec_artist = _norm(_artist_credit_str(rec.get("artist-credit")))
+        base = 0
+        if n_title and rec_title == n_title:
+            base += 40
+        elif n_title and rec_title and n_title in rec_title:
+            base += 25
+        elif n_title and rec_title and rec_title in n_title:
+            base += 10
+        if n_artist and rec_artist and (rec_artist == n_artist or n_artist in rec_artist):
+            base += 30
+        elif n_artist and rec_artist and rec_artist in n_artist:
+            base += 10
+        if base < 10:
+            continue
+        releases = rec.get("releases") or rec.get("release-list") or []
+        if not releases:
+            continue
+        best_rel, best_s = None, base
+        for rel in releases:
+            rs = base + _score_release(rel, album)
+            if rs > best_s:
+                best_rel, best_s = rel, rs
+        if best_rel:
+            scored.append((best_s, best_rel, rec))
+
+    for score, rel, rec in sorted(scored, key=lambda x: -x[0])[:8]:
+        cand = _enrich_candidate(rel, rec, score, meta)
+        if cand:
+            key = (cand["release_id"], cand["recording_id"])
+            if key not in seen:
+                seen.add(key)
+                candidates.append(cand)
+
+    # 2. Album browse fallback (all album tracks, no position bonus — the
+    #    human decides; MB occasionally mangles tracklists when throttled)
+    if album and artist and not candidates:
+        for cand in _album_browse_candidates(artist, album, title, meta, position_bonus=False):
+            key = (cand["release_id"], cand["recording_id"])
+            if key not in seen:
+                seen.add(key)
+                candidates.append(cand)
+
+    # 3. Artist browse fallback
+    if artist and title and not candidates:
+        for cand in _artist_browse_candidates(artist, title, meta):
+            key = (cand["release_id"], cand["recording_id"])
+            if key not in seen:
+                seen.add(key)
+                candidates.append(cand)
+
+    return sorted(candidates, key=lambda c: -c["score"])[:10]
+
+
 def _artist_mbid(artist: str) -> str | None:
     """Resolve an artist name to an MBID via artist search."""
     try:
@@ -215,8 +293,15 @@ def _has_cover_art(release_id: str) -> bool:
     return _caa_cache[release_id]
 
 
-def _album_browse_candidates(artist: str, album: str, title: str, meta: dict) -> list[dict]:
-    """Browse the artist's releases, find the album, return per-track candidates."""
+def _album_browse_candidates(artist: str, album: str, title: str, meta: dict,
+                             position_bonus: bool = True) -> list[dict]:
+    """Browse the artist's releases, find the album, return per-track candidates.
+
+    position_bonus=False for manual searching: the +50 position bonus trusts
+    the release tracklist, which MB occasionally returns mangled during
+    degraded responses — acceptable for auto-tagging (threshold-guarded) but
+    not for ordering a human picker.
+    """
     mbid = _artist_mbid(artist)
     if not mbid:
         return []
@@ -275,7 +360,7 @@ def _album_browse_candidates(artist: str, album: str, title: str, meta: dict) ->
             score += 40
         elif n_title and n_title in _norm(rec_title):
             score += 25
-        if src_tn is not None and str(t.get("position") or "").strip() == str(src_tn).strip():
+        if position_bonus and src_tn is not None and str(t.get("position") or "").strip() == str(src_tn).strip():
             # Album + artist + exact position is a decisive match (same
             # heuristic Picard uses) — well above the auto threshold.
             score += 50
@@ -298,21 +383,26 @@ def _album_browse_candidates(artist: str, album: str, title: str, meta: dict) ->
 
 
 def _artist_browse_candidates(artist: str, title: str, meta: dict) -> list[dict]:
-    """Browse the artist's recordings, client-filter by title."""
-    mbid = _artist_mbid(artist)
-    if not mbid:
-        return []
-    try:
-        data = browse_recordings(mbid)
-    except Exception as e:
-        print(f"[MB] recording browse failed: {e}", flush=True)
-        return []
+    """Search recordings by title, client-filter by artist name.
+
+    (Browse recordings can't include releases — the `release-list` key only
+    exists on search responses' `releases`.)
+    """
     n_title = _norm(title)
+    n_artist = _norm(artist)
+    try:
+        data = search_recordings(f'recording:"{_escape(title)}"', limit=50)
+    except Exception as e:
+        print(f"[MB] recording search failed: {e}", flush=True)
+        return []
     candidates = []
     for rec in data.get("recordings", []):
         if _norm(rec.get("title") or "") != n_title:
             continue
-        rels = rec.get("release-list") or []
+        rec_artist = _norm(_artist_credit_str(rec.get("artist-credit")))
+        if not (rec_artist == n_artist or n_artist in rec_artist):
+            continue
+        rels = rec.get("releases") or rec.get("release-list") or []
         for rel in rels[:3]:
             cand = _enrich_candidate(rel, rec, 40 + 30 + _score_release(rel, meta.get("album")), meta)
             if cand:
@@ -368,7 +458,7 @@ def resolve_track(meta: dict) -> dict:
             base += 15
         if base < 25:
             continue
-        releases = rec.get("release-list") or []
+        releases = rec.get("releases") or rec.get("release-list") or []
         if not releases:
             continue
         best_release, best_score = None, base
@@ -390,8 +480,16 @@ def resolve_track(meta: dict) -> dict:
     # Fallbacks: MB search can't match titles that differ in language from the
     # source (e.g. Japanese vs romanized). Browse the artist's releases and
     # match the album client-side, then match position within the album.
-    if not candidates and artist and album:
-        candidates = _album_browse_candidates(artist, album, title, meta)
+    # Album browse runs even when search found something: the +50 position
+    # match outranks search hits (e.g. a standalone single) so album imports
+    # auto-tag the actual album track instead of a single release.
+    if artist and album:
+        seen = {(c["release_id"], c["recording_id"]) for c in candidates}
+        for cand in _album_browse_candidates(artist, album, title, meta):
+            key = (cand["release_id"], cand["recording_id"])
+            if key not in seen:
+                seen.add(key)
+                candidates.append(cand)
     if not candidates and artist and title:
         candidates = _artist_browse_candidates(artist, title, meta)
 
@@ -411,8 +509,19 @@ def resolve_track(meta: dict) -> dict:
 # Release details → tags
 # ---------------------------------------------------------------------------
 
-def _find_track_in_release(release: dict, position: int | None, title: str):
-    """Return (track, medium, index_within_medium) matching position or title."""
+def _find_track_in_release(release: dict, position: int | None, title: str,
+                           recording_id: str | None = None):
+    """Return (track, medium, index_within_medium).
+
+    Priority: exact recording id (an explicit/auto candidate pick — this must
+    win, the source position is only a hint and is often wrong), then source
+    position, then title.
+    """
+    if recording_id:
+        for medium in release.get("media") or []:
+            for i, track in enumerate(medium.get("tracks") or [], start=1):
+                if (track.get("recording") or {}).get("id") == recording_id:
+                    return track, medium, i
     n_title = _norm(title)
     for medium in release.get("media") or []:
         for i, track in enumerate(medium.get("tracks") or [], start=1):
@@ -441,7 +550,8 @@ def fetch_tags(candidate: dict, source: dict) -> dict:
 
     position = source.get("track_number")
     title = source.get("title") or candidate.get("title") or ""
-    track, medium, idx = _find_track_in_release(release, position, title)
+    track, medium, idx = _find_track_in_release(
+        release, position, title, candidate.get("recording_id"))
     if track is None and release.get("media"):
         medium = release["media"][0]
         track = (medium.get("tracks") or [None])[0]
@@ -536,13 +646,23 @@ def fetch_tags(candidate: dict, source: dict) -> dict:
 
 
 def source_fallback_tags(source: dict) -> dict:
-    """Tags straight from the source metadata when MB is skipped/unmatched."""
+    """Tags straight from the source metadata when MB is skipped/unmatched.
+
+    albumartist is the PRIMARY artist — features must never become the
+    albumartist (Spotify's internal API lists them in album artists).
+    """
     tn = source.get("track_number") or ""
     tracknumber = str(tn).zfill(2) if isinstance(tn, int) else str(tn)
+    artists = source.get("artists") or []
+    album_artist = source.get("album_artist")
+    if not album_artist:
+        album_artist = artists[0] if artists else (source.get("artist") or "").split(",")[0].strip()
+    if not album_artist:
+        album_artist = "Unknown Artist"
     return {
         "title": source.get("title") or "Unknown",
-        "artist": source.get("artist") or source.get("album_artist") or "Unknown Artist",
-        "albumartist": source.get("album_artist") or source.get("artist") or "Unknown Artist",
+        "artist": source.get("artist") or album_artist,
+        "albumartist": album_artist,
         "album": source.get("album") or "Unknown Album",
         "tracknumber": tracknumber,
         "date": source.get("year") or "",
