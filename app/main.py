@@ -7,26 +7,39 @@ resolution on ambiguous MB matches and file conflicts.
 
 import asyncio
 import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import download, library, search as search_mod, tagging
+from . import conform, download, library, search as search_mod, tagging
 from .config import PORT, HOST, MAX_CONCURRENT, PROJECT_ROOT, LIBRARY_DIR
-from .preview import iter_ytdl_stream, resolve_stream_url, validate_stream
+from .preview import (
+    PreviewUnavailable,
+    audio_response,
+    cached_preview,
+    resolve_stream_url,
+    validate_stream,
+    warm_preview,
+)
 
 app = FastAPI(title="omnisongscraper")
 
 
 @app.middleware("http")
 async def no_cache(request, call_next):
-    """Force revalidation so browsers never serve stale HTML/JS after an update."""
+    """Force revalidation so browsers never serve stale HTML/JS after an update.
+
+    Preview audio is the exception: it's a complete cached file that the
+    browser should keep, otherwise every seek would refetch ranges.
+    """
     response = await call_next(request)
-    response.headers["Cache-Control"] = "no-cache"
+    if not request.url.path.startswith("/api/preview"):
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 STATIC = PROJECT_ROOT / "static"
@@ -131,7 +144,10 @@ async def _run_track(job: Job, track: Track) -> None:
 
         track.state = "tagging"
         track.message = "Resolving on MusicBrainz"
-        resolution = await asyncio.to_thread(tagging.resolve_track, track.source)
+        # AcoustID fingerprint lookup first; fall back to heuristic search.
+        resolution = await asyncio.to_thread(tagging.acoustid_resolve, opus)
+        if not resolution["candidates"]:
+            resolution = await asyncio.to_thread(tagging.resolve_track, track.source)
         candidates = resolution["candidates"]
         chosen = resolution["chosen"]
         track.mb_candidates = candidates
@@ -190,8 +206,11 @@ async def _run_track(job: Job, track: Track) -> None:
 
         src_url = track.source.get("url") or ""
         tags["comment"] = src_url
-        if track.source.get("source") == "spotify":
-            tags["woas"] = src_url
+
+        # Conform: KEEP-set, HTML unescape, fullwidth→ASCII, year→date —
+        # BEFORE writing tags or touching the library, so the file, its
+        # filename, and conflict detection all use the same values.
+        tags = conform.conform_tags(tags)
 
         cover = await asyncio.to_thread(
             tagging.fetch_cover, mb_cover_url, track.source.get("cover"))
@@ -284,6 +303,16 @@ async def api_search(q: str = "", limit: int = 15):
     q = q.strip()
     if not q:
         return {"results": []}
+    if search_mod.is_media_link(q):
+        # Pasted link: show the track / album / playlist it points to as
+        # result cards so it can be previewed and imported like any search hit.
+        try:
+            tracks = await asyncio.to_thread(search_mod.resolve_url, q)
+        except Exception:  # half-typed or dead link
+            tracks = []
+        if not tracks:
+            return {"results": [], "message": "Couldn't read that link"}
+        return {"results": [t.to_dict() for t in tracks]}
     results = await asyncio.to_thread(search_mod.search_all, q, limit)
     return {"results": results}
 
@@ -301,16 +330,24 @@ async def api_mb_search(title: str = "", artist: str = "", album: str = "",
     return {"candidates": candidates}
 
 
-@app.get("/api/preview")
-async def api_preview(url: str = "", title: str = "", artist: str = ""):
+@app.api_route("/api/preview", methods=["GET", "HEAD"])
+async def api_preview(request: Request, url: str = "", title: str = "", artist: str = ""):
+    """Serve the track's audio from the on-disk preview cache.
+
+    The file is complete before the response starts, so it carries a real
+    Content-Length and honours Range — that's what makes the player seekable.
+    """
     url = url.strip()
     if not url:
         raise HTTPException(400, "url required")
-    stream_url, content_type = await asyncio.to_thread(
-        resolve_stream_url, url, title, artist)
-    if not stream_url:
-        raise HTTPException(404, "No playable stream found — no matching YouTube Music video")
-    return StreamingResponse(iter_ytdl_stream(stream_url), media_type=content_type)
+    try:
+        path = await asyncio.to_thread(cached_preview, url, title, artist)
+    except PreviewUnavailable as e:
+        raise HTTPException(404, str(e))
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "preview download timed out")
+    return audio_response(path, request.headers.get("range"),
+                          head=request.method == "HEAD")
 
 
 @app.get("/api/preview-info")
@@ -318,16 +355,21 @@ async def api_preview_info(url: str = "", title: str = "", artist: str = ""):
     """Resolve + validate a preview stream without streaming it.
 
     Returns {ok, reason} so the UI can show why a preview is unavailable
-    before the audio element even tries to load.
+    before the audio element even tries to load. When the stream is playable
+    the audio is cached in the background so playback starts immediately.
     """
     url = url.strip()
     if not url:
         raise HTTPException(400, "url required")
-    stream_url, _ = await asyncio.to_thread(resolve_stream_url, url, title, artist)
+    stream_url = await asyncio.to_thread(resolve_stream_url, url, title, artist)
     if not stream_url:
         return {"ok": False, "reason": "No matching YouTube Music video found"}
+    # Start caching while validation runs — yt-dlp sits out a site-mandated
+    # sleep before downloading, so overlapping the two calls is free latency.
+    warm = asyncio.create_task(asyncio.to_thread(warm_preview, url, title, artist))
     err = await asyncio.to_thread(validate_stream, stream_url)
     if err:
+        warm.cancel()
         return {"ok": False, "reason": f"Unavailable on YouTube: {err}"}
     return {"ok": True, "reason": ""}
 

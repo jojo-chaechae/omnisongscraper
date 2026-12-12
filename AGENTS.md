@@ -14,6 +14,25 @@ The library is a plain portable folder (used by Tauon / Symfonium via WebDAV /
 MPD directly). **No database, no MPD integration, no m3u handling, no beets.**
 Schema: `library/(albumartist)/(album)/(NN) title.opus` + `cover.jpg`.
 
+The `albumartist` folder is **not** the raw tag. `artists.py` derives it:
+
+1. **Collab folding** — a multi-artist albumartist credit (`Arcane & League of
+   Legends`, `S3RL feat. Mixie Moon`, `beabadoobee with Clairo`) becomes the
+   first/main artist (`Arcane`, `S3RL`, `beabadoobee`). Sole artists (incl.
+   band names like `MYTH & ROID`, `Earth, Wind & Fire`) are kept verbatim.
+   The collab-vs-sole decision uses the count of `musicbrainz_albumartistid`
+   values, not string heuristics (so `MYTH & ROID` isn't mis-folded).
+2. **Canonical name** — when the library already holds a folder for that
+   artist's MBID, the most common spelling wins (majority → native-script →
+   longest). This is what merges `IVE`/`아이브`, `TAEYANG`/`태양`, and keeps new
+   imports landing in existing folders. The map is built from the library on
+   first use and invalidated after each import.
+
+Tags keep the raw Picard/MB credit — only the folder name folds. The library
+has historically been Picard-tagged then reorganized with this same rule, so
+files on disk carry raw credits (`Arcane & League of Legends`) inside folders
+named for the main artist (`Arcane/`).
+
 ## Running
 
 ```bash
@@ -27,6 +46,12 @@ system python.
 
 Config in `config.toml` (port, library dir, spotdl creds path, concurrency,
 cookies, JS runtime).
+
+Extra runtime deps beyond `requirements.txt`:
+- **AcoustID**: needs the `chromaprint`/`fpcalc` system lib (Arch: `chromaprint`,
+  `python-pyacoustid`; Debian: `libchromaprint-tools` + `python3-pyacoustid`)
+  and a free API key from https://acoustid.org/ in `[acoustid] api_key`.
+  Empty key → AcoustID step disabled (heuristics only).
 
 ### Multi-machine (desktop + thinkpad via Tailscale)
 
@@ -57,9 +82,11 @@ static/            vanilla JS SPA (index.html, app.js, style.css)
 app/
 ├── main.py        FastAPI + asyncio job queue + per-track state machine
 ├── search.py      YT Music + Spotify adapters → TrackResult; URL→tracklist
-├── preview.py     yt-dlp audio streaming proxy (exact track audio)
+├── preview.py     yt-dlp audio proxy: cached to disk, served with Range
 ├── download.py    yt-dlp/spotdl → opus staging; 429 global backoff, 403 retries
-├── tagging.py     MusicBrainz resolve/score, tag writer, cover art
+├── tagging.py     AcoustID + MusicBrainz resolve/score, tag writer, cover art
+├── conform.py     post-tag normalization: KEEP-set, HTML unescape
+├── artists.py     artist-folder naming: collab folding + per-MBID canonical names
 ├── library.py     schema-safe naming, atomic moves, content-based dup detection
 └── config.py      config.toml + spotdl credential access
 ```
@@ -69,7 +96,7 @@ app/
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/search?q=` | merged results: Spotify + YT Music songs + YouTube videos (deduped, spotify/ytmusic preferred) |
-| `GET /api/preview?url=&title=&artist=` | streams exact audio via yt-dlp; spotify URLs resolved to their YT Music video first |
+| `GET /api/preview?url=&title=&artist=` | audio for a track: downloaded to a cache dir, then served as a file with `Content-Length` + `Range` (seekable); spotify URLs resolved to their YT Music video first |
 | `POST /api/import` | `{url}` (track/album/playlist) or `{tracks:[...]}` (multi-select) → job_id |
 | `GET /api/jobs`, `/api/jobs/{id}` | job + per-track states |
 | `POST /api/jobs/{id}/resolve` | `{track_id, decision}` for `awaiting_mb` / `awaiting_conflict` tracks |
@@ -81,13 +108,13 @@ Job = 1..N tracks (single, album, playlist, or search multi-select).
 Per-track: `queued → downloading → tagging → importing → done | error | skipped`,
 pausing at:
 
-- **`awaiting_mb`** — MusicBrainz match below the auto threshold (or no match):
-  UI shows candidates; user picks a release, uses source metadata, or skips.
-  Other tracks keep running. When MB finds **no candidates at all**, the
-  track pauses for explicit confirmation before importing with source
-  metadata; `{action: "source"|"skip", apply_all: true}` sets a job-wide
-  `fallback_policy` that auto-applies to every remaining track that fails MB
-  (including ones already paused — the resolve endpoint wakes them).
+- **`awaiting_mb`** — no confident match (AcoustID produced no clear winner, or
+  the heuristic search is below threshold): UI shows candidates; user picks a
+  release, uses source metadata, or skips. Other tracks keep running. When MB
+  finds **no candidates at all**, the track pauses for explicit confirmation
+  before importing with source metadata; `{action: "source"|"skip", apply_all: true}`
+  sets a job-wide `fallback_policy` that auto-applies to every remaining track
+  that fails MB (including ones already paused — the resolve endpoint wakes them).
   The no-match panel also offers **manual MB search** (`relaxed_search`):
   looser thresholds, all strategies merged, no position bonus (MB
   occasionally returns mangled tracklists under throttling — fine for
@@ -99,6 +126,19 @@ pausing at:
 
 Track pause events are cleared before each wait (a consumed `asyncio.Event`
 stays set and would auto-resolve the next pause with a stale decision).
+
+## Resolving (tagging.py)
+
+Two-stage resolution, both feeding the same candidate picker:
+
+1. **AcoustID** (`acoustid_resolve`) — fingerprints the staged opus via
+   pyacoustid + chromaprint/fpcalc, queries the AcoustID API, and returns
+   candidate recordings→releases. Auto-tags a clear winner (score ≥ 90 with
+   ≥ 15 margin on the 0-100 scale); otherwise the user picks. Disabled when
+   `[acoustid] api_key` is empty (falls straight through to heuristics).
+2. **Heuristic MB search** (`resolve_track`) — used when AcoustID finds
+   nothing (common for YT re-uploads/remixes/nightcore, which aren't known
+   recordings). Multi-strategy, all rate-limited to 1 req/s with 429/503 retries.
 
 ## MusicBrainz matching (tagging.py)
 
@@ -125,10 +165,28 @@ Cover art: coverartarchive; siblings with art are preferred (CAA cache).
 Fetched tags mirror Picard output: musicbrainz_* MBIDs, artist_credit,
 tracktotal, date/originaldate, genre (from release-group), label, catno,
 barcode, asin, isrc (separate recording lookup), media, releasestatus/type,
-language, comment=source URL, woas for spotify. Cover embedded via
-`METADATA_BLOCK_PICTURE` (base64) **and** written to the album dir deduped:
+language, comment=source URL. Cover is written to the album dir deduped:
 matches any existing `*.jpg` byte-for-byte → skip; else `cover.jpg`, or the
 first free `cover.N.jpg` slot (original covers are never overwritten).
+**Art is never embedded in the opus** — the library keeps covers as files only.
+
+## Conforming (conform.py)
+
+Every track's tags are passed through `conform.conform_tags()` in `main.py`
+right after tagging, BEFORE `write_tags` and BEFORE conflict detection, so the
+written file, its filename, and dedup all use the same values:
+
+- Drop anything outside the canonical KEEP-set (removes `woas`, `year`, and
+  any non-standard tag a source or future tool adds). `unmatched=1` is kept —
+  it marks tracks imported from source metadata because MusicBrainz had no
+  match (set by `source_fallback_tags`, absent on MB-tagged imports).
+- Drop empty values; `year` is folded into `date`.
+- `html.unescape` on text tags (fixes `&#039;`, `&amp;`, …).
+- Normalize fullwidth punctuation to ASCII (`（ ）－／` etc.).
+
+CJK in names is kept as-is (no romanization). `conform.lint(path)` verifies
+a landed file and reports violations (non-KEEP tags, embedded art, HTML
+entities).
 
 ## Gotchas
 
@@ -136,6 +194,16 @@ first free `cover.N.jpg` slot (original covers are never overwritten).
   "n challenge solving failed" unless a JS runtime (node/bun/deno) is
   available and configured via `js_runtimes`. The desktop has node/bun/deno
   (auto-detected); the thinkpad needs `js_runtimes = "bun"`.
+- **Previews must be a file, not a pipe.** `/api/preview` downloads yt-dlp's
+  output into `<tmp_dir>/previews` and serves it with `Content-Length` +
+  `Accept-Ranges`/`Range` (Starlette 0.27's `FileResponse` has no range
+  support, hence the hand-rolled 206). Piping yt-dlp straight to the response
+  gives no length, so the browser can't scrub — that was the "can't seek"
+  bug. Cache: 40 files / 6 h, LRU by mtime; identical requests share one
+  download via a per-key lock. yt-dlp also honours YouTube's `available_at`
+  (`[download] Sleeping 6.00 seconds as required by the site`), so a cold
+  preview needs a few seconds before the first byte — `/api/preview-info`
+  starts the download during validation to hide most of it.
 - **musicbrainzngs is NOT used for parsing** — 0.7.x silently drops
   `media`/`tracks` from JSON responses. MB calls go through `requests` +
   direct JSON parsing in `tagging.py`.

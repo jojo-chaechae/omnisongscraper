@@ -37,6 +37,10 @@
   <button id="player-close">✕</button>
   <div id="player-info" class="player-info"></div>
   <audio id="audio" controls></audio>
+  <div class="vol">
+    <button id="vol-toggle" class="vol-icon" type="button" title="Mute">🔊</button>
+    <input id="volume" type="range" min="0" max="100" step="1" value="80" aria-label="Volume" title="Volume">
+  </div>
 </div>
 
 <template id="tmpl-card">
@@ -55,6 +59,6 @@
   </article>
 </template>
 
-<script src="/static/app.js?v=2"></script>
+<script src="/static/app.js?v=4"></script>
 </body>
 </html>

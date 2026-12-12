@@ -6,3 +6,5 @@ musicbrainzngs>=0.7.1
 spotipy>=2.26
 ytmusicapi>=1.12
 requests>=2.31
+# AcoustID fingerprint resolution (also needs the chromaprint/fpcalc system lib)
+acoustid>=1.3

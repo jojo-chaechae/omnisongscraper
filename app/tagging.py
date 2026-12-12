@@ -6,17 +6,20 @@ drops media/tracks). Respects the 1 req/s rate limit with a global lock and
 retries on 429/503.
 """
 
-import base64
 import io
 import re
 import threading
 import time
 
 import requests
-from mutagen.flac import Picture
 from mutagen.oggopus import OggOpus
 
-from .config import MB_EMAIL
+from .config import ACOUSTID_API_KEY, MB_EMAIL
+
+try:
+    import acoustid
+except ImportError:
+    acoustid = None
 
 MB_BASE = "https://musicbrainz.org/ws/2"
 _HEADERS = {
@@ -98,6 +101,27 @@ def get_recording(recording_id: str, includes: list[str]) -> dict:
 
 def _norm(s) -> str:
     return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+
+def _iso_date(d) -> str:
+    """Normalize a date value to an ISO string (2015-08-21).
+
+    AcoustID's raw JSON carries dates as {"year", "month", "day"} objects,
+    unlike MusicBrainz WS2 which uses plain strings.
+    """
+    if not isinstance(d, dict):
+        return d or ""
+    try:
+        y, m, day = (int(d.get(k) or 0) for k in ("year", "month", "day"))
+    except (TypeError, ValueError):
+        return ""
+    if not y:
+        return ""
+    if m and day:
+        return f"{y:04d}-{m:02d}-{day:02d}"
+    if m:
+        return f"{y:04d}-{m:02d}"
+    return str(y)
 
 
 def _escape(s: str) -> str:
@@ -410,6 +434,86 @@ def _artist_browse_candidates(artist: str, title: str, meta: dict) -> list[dict]
     return candidates
 
 
+def acoustid_resolve(opus_path) -> dict:
+    """Resolve a downloaded opus via AcoustID fingerprint lookup.
+
+    Returns {"chosen": candidate|None, "candidates": [candidate, ...]} in the
+    same shape as resolve_track, so the caller can use it as a first pass and
+    fall back to the heuristic MB search when it finds nothing.
+
+    Requires a configured AcoustID API key (config.toml [acoustid] api_key)
+    and pyacoustid + chromaprint/fpcalc. Auto-tags on a clear fingerprint
+    winner (score >= 90 with >= 15 margin on the 0-100 scale); otherwise the
+    candidates are presented to the user via the existing MB picker.
+    """
+    if acoustid is None or not ACOUSTID_API_KEY:
+        return {"chosen": None, "candidates": []}
+    try:
+        data = acoustid.match(
+            ACOUSTID_API_KEY, str(opus_path),
+            meta=["recordings", "releases"], parse=False)
+    except Exception as e:
+        print(f"[acoustid] lookup failed: {e}", flush=True)
+        return {"chosen": None, "candidates": []}
+
+    if (data or {}).get("status") != "ok":
+        print(f"[acoustid] API error: {data.get('error')}", flush=True)
+        return {"chosen": None, "candidates": []}
+
+    candidates: list[dict] = []
+    seen: set[tuple] = set()
+    for res in (data.get("results") or [])[:8]:
+        try:
+            score = int(round(float(res.get("score") or 0) * 100))
+        except (TypeError, ValueError):
+            continue
+        recs = res.get("recordings") or []
+        if not recs:
+            continue
+        rec = recs[0]
+        rec_id = rec.get("id") or res.get("id")
+        if not rec_id:
+            continue
+        rec_title = rec.get("title") or ""
+        artist = ", ".join(
+            a.get("name", "") for a in rec.get("artists") or []
+            if a.get("name") and a["name"].lower() not in ("[unknown]", "unknown")
+        )
+        for rel in (rec.get("releases") or [])[:5]:
+            rel_id = rel.get("id")
+            if not rel_id:
+                continue
+            key = (rel_id, rec_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            mediums = rel.get("mediums") or []
+            fmt = mediums[0].get("format") if mediums else ""
+            candidates.append({
+                "release_id": rel_id,
+                "recording_id": rec_id,
+                "title": rec_title,
+                "artist": artist,
+                "album": rel.get("title") or "",
+                "date": _iso_date(rel.get("date")),
+                "status": "",
+                "format": fmt or "",
+                "track_count": int(rel.get("medium-count") or 0),
+                "position": None,
+                "score": score,
+            })
+
+    if not candidates:
+        return {"chosen": None, "candidates": []}
+
+    candidates.sort(key=lambda c: -c["score"])
+    scores = [c["score"] for c in candidates]
+    top = candidates[0]
+    second = scores[1] if len(scores) > 1 else -1
+    chosen = top if (top["score"] >= AUTO_SCORE and top["score"] - second >= AUTO_MARGIN) else None
+    return {"chosen": chosen, "candidates": candidates}
+
+
 def resolve_track(meta: dict) -> dict:
     """Search MusicBrainz for a track.
 
@@ -633,7 +737,7 @@ def fetch_tags(candidate: dict, source: dict) -> dict:
         "musicbrainz_trackid": recording.get("id") or "",
         "musicbrainz_releasetrackid": (track or {}).get("id") or "",
         "musicbrainz_albumid": release.get("id") or "",
-        "musicbrainz_albumartistid": (albumartist_ids[0] if albumartist_ids else ""),
+        "musicbrainz_albumartistid": albumartist_ids,
         "musicbrainz_artistid": (artist_ids[0] if artist_ids else ""),
         "musicbrainz_releasegroupid": rg.get("id") or "",
         "musicbrainz_workid": (recording.get("work-ids") or [{}])[0].get("id") if recording.get("work-ids") else "",
@@ -671,6 +775,7 @@ def source_fallback_tags(source: dict) -> dict:
         "genre": [],
         "comment": source.get("url") or "",
         "woas": source.get("url") if source.get("source") == "spotify" else "",
+        "unmatched": "1",
     }
 
 
@@ -718,7 +823,13 @@ def fetch_cover(mb_cover_url: str | None, fallback_url: str | None) -> bytes | N
 
 
 def write_tags(opus_path, tags: dict, cover: bytes | None) -> None:
-    """Write vorbis tags + embedded cover art into an opus file."""
+    """Write vorbis tags into an opus file.
+
+    Cover art is intentionally NOT embedded: the library stores covers only as
+    ``cover.jpg``/``cover.N.jpg`` files (written by library.import_opus), and
+    the existing library has no embedded art. ``cover`` is accepted for API
+    compatibility but ignored here.
+    """
     audio = OggOpus(opus_path)
     audio.clear()
 
@@ -737,14 +848,6 @@ def write_tags(opus_path, tags: dict, cover: bytes | None) -> None:
 
     src_url = tags.get("comment") or tags.get("woas")
     if src_url:
-        audio["comment"] = [src_url]
-
-    if cover:
-        pic = Picture()
-        pic.type = 3
-        pic.mime = "image/jpeg"
-        pic.desc = "cover"
-        pic.data = cover
-        audio["METADATA_BLOCK_PICTURE"] = [base64.b64encode(pic.write()).decode("ascii")]
+        setv("comment", src_url)
 
     audio.save()

@@ -29,6 +29,8 @@ const el = {
   playerClose: $("#player-close"),
   playerInfo: $("#player-info"),
   audio: $("#audio"),
+  volume: $("#volume"),
+  volToggle: $("#vol-toggle"),
 };
 
 // ---------------------------------------------------------------------------
@@ -100,7 +102,7 @@ async function runSearch() {
     state.results = data.results || [];
     state.selected.clear();
     renderResults();
-    el.searchStatus.textContent = `${state.results.length} results`;
+    el.searchStatus.textContent = data.message || `${state.results.length} results`;
   } catch (err) {
     el.searchStatus.textContent = `search failed: ${err}`;
   }
@@ -145,10 +147,26 @@ el.importSelected.addEventListener("click", () => {
   importTracks(tracks);
 });
 
+// The player bar is fixed to the bottom, so body padding (see style.css) has
+// to match its height — otherwise the last row hides behind it. Published as
+// a CSS var and kept in sync while the bar wraps or the window resizes.
+function syncPlayerSpace() {
+  const open = !el.player.classList.contains("hidden");
+  const h = open ? el.player.offsetHeight : 0;
+  document.documentElement.style.setProperty("--player-h", `${h}px`);
+}
+
+if ("ResizeObserver" in window) {
+  new ResizeObserver(syncPlayerSpace).observe(el.player);
+}
+window.addEventListener("resize", syncPlayerSpace);
+syncPlayerSpace();
+
 async function playPreview(card, r) {
   const key = `${r.source}:${r.url}`;
   state.playingKey = key;
   el.player.classList.remove("hidden");
+  syncPlayerSpace();
   el.playerInfo.textContent = `${r.title} — ${r.artist}`;
   const params = `url=${encodeURIComponent(r.url)}&title=${encodeURIComponent(r.title)}&artist=${encodeURIComponent(r.artist)}`;
   try {
@@ -174,9 +192,66 @@ el.audio.addEventListener("error", () => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Volume (cubic curve)
+// ---------------------------------------------------------------------------
+// Slider 0-100 maps to gain as gain = (pos/100)^3. Perceived loudness is
+// roughly logarithmic, so a cube makes the slider feel even along its whole
+// travel; a linear slider spends most of its useful range in the first few
+// pixels and then jumps to "too loud".
+const VOL_KEY = "omnisongscraper.vol";
+const VOL_DEFAULT = 80;
+
+const sliderToGain = (pos) => (pos / 100) ** 3;
+const gainToSlider = (gain) => Math.round(Math.cbrt(Math.max(0, gain)) * 100);
+
+let muteRestore = VOL_DEFAULT;
+
+function setVolIcon(pos) {
+  el.volToggle.textContent = pos === 0 ? "🔇" : pos < 34 ? "🔈" : pos < 67 ? "🔉" : "🔊";
+  el.volToggle.title = pos === 0 ? "Unmute" : "Mute";
+}
+
+function applyVolume(pos) {
+  pos = Math.min(100, Math.max(0, Math.round(pos)));
+  el.volume.value = pos;
+  el.audio.volume = sliderToGain(pos); // silently ignored where volume is read-only (iOS)
+  el.volume.style.setProperty("--vol-fill", `${pos}%`);
+  setVolIcon(pos);
+  if (pos > 0) {
+    try { localStorage.setItem(VOL_KEY, String(pos)); } catch {}
+  }
+}
+
+const storedVol = localStorage.getItem(VOL_KEY);
+applyVolume(storedVol == null ? VOL_DEFAULT : Number(storedVol));
+
+el.volume.addEventListener("input", () => applyVolume(Number(el.volume.value)));
+
+el.volToggle.addEventListener("click", () => {
+  const pos = Number(el.volume.value);
+  if (pos > 0) {
+    muteRestore = pos;
+    applyVolume(0);
+  } else {
+    applyVolume(muteRestore || VOL_DEFAULT);
+  }
+});
+
+// The native <audio controls> volume slider can still change the gain; mirror
+// it back onto ours (position = cube root of the real gain).
+el.audio.addEventListener("volumechange", () => {
+  const pos = gainToSlider(el.audio.volume);
+  if (Math.abs(pos - Number(el.volume.value)) <= 1) return;
+  el.volume.value = pos;
+  el.volume.style.setProperty("--vol-fill", `${pos}%`);
+  setVolIcon(pos);
+});
+
 el.playerClose.addEventListener("click", () => {
   el.audio.pause();
   el.player.classList.add("hidden");
+  syncPlayerSpace();
   document.querySelectorAll(".card.playing").forEach((c) => c.classList.remove("playing"));
 });
 

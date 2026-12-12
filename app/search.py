@@ -385,6 +385,8 @@ def resolve_url(url: str) -> list[TrackResult]:
     """Turn a track/album/playlist URL into a list of TrackResults."""
     url = url.strip()
     m = re.search(r"(?:youtube\.com|music\.youtube\.com)/(?:watch\?v=|browse/)([A-Za-z0-9_-]{11})", url)
+    if not m:
+        m = re.search(r"youtu\.be/([A-Za-z0-9_-]{11})", url)
     if m:
         return [_ytm_single(m.group(1))]
     m = re.search(r"(?:youtube\.com|music\.youtube\.com)/playlist\?(?:.*&)?list=(PL[A-Za-z0-9_-]+|OLAK5uy_[A-Za-z0-9_-]+)", url)
@@ -403,6 +405,14 @@ def resolve_url(url: str) -> list[TrackResult]:
     if m:
         return _spf_playlist(m.group(1))
     return []
+
+
+_LINK_RE = re.compile(r"^(?:https?://)?(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|spotify\.com|open\.spotify\.com)(?:/|$|\?)", re.I)
+
+
+def is_media_link(text: str) -> bool:
+    """True when the search text is a YouTube / Spotify link rather than a query."""
+    return bool(_LINK_RE.match(text.strip()))
 
 
 # ---------------------------------------------------------------------------

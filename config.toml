@@ -27,3 +27,8 @@ config_file = "~/.config/spotdl/config.json"
 [musicbrainz]
 # MusicBrainz requires a contact email in the User-Agent string.
 user_agent_email = "omnisongscraper@localhost"
+
+[acoustid]
+# AcoustID API key for fingerprint matching (https://acoustid.org/).
+# Empty string disables AcoustID resolution (falls back to heuristics).
+api_key = "***REMOVED***"
