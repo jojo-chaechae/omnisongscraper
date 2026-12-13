@@ -1,7 +1,5 @@
 # omnisongscraper — Agent Guide
 
-**Private repo — do not publish, push to public remotes, or share.**
-
 ## Overview
 
 Web UI for the loop: **search → preview → import** songs into a portable
