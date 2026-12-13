@@ -30,5 +30,7 @@ user_agent_email = "omnisongscraper@localhost"
 
 [acoustid]
 # AcoustID API key for fingerprint matching (https://acoustid.org/).
-# Empty string disables AcoustID resolution (falls back to heuristics).
-api_key = "***REMOVED***"
+# Do NOT put the real key here (this file is committed). Set the
+# ACOUSTID_API_KEY environment variable instead (see .env.example / AGENTS.md).
+# Empty value disables AcoustID resolution (falls back to heuristics).
+api_key = ""

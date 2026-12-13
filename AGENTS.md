@@ -48,7 +48,11 @@ cookies, JS runtime).
 Extra runtime deps beyond `requirements.txt`:
 - **AcoustID**: needs the `chromaprint`/`fpcalc` system lib (Arch: `chromaprint`,
   `python-pyacoustid`; Debian: `libchromaprint-tools` + `python3-pyacoustid`)
-  and a free API key from https://acoustid.org/ in `[acoustid] api_key`.
+  and a free API key from https://acoustid.org/.
+  The key is read from the `ACOUSTID_API_KEY` environment variable (falls back
+  to `[acoustid] api_key` in config.toml). **Never commit the key**: keep
+  `config.toml`'s `api_key` empty and put the real value in the gitignored
+  `.env` file (copy `.env.example`). `run.sh` loads `.env` automatically.
   Empty key → AcoustID step disabled (heuristics only).
 
 ### Multi-machine (desktop + thinkpad via Tailscale)

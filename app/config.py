@@ -1,6 +1,7 @@
 """Configuration loading: config.toml + Spotify credentials from spotdl config."""
 
 import json
+import os
 import tomllib
 from pathlib import Path
 
@@ -21,7 +22,9 @@ _raw_cookie_file = (_cfg["downloads"].get("cookies_file") or "").strip()
 COOKIES_FILE = Path(_raw_cookie_file).expanduser() if _raw_cookie_file else None
 JS_RUNTIMES = (_cfg["downloads"].get("js_runtimes") or "").strip()
 MB_EMAIL = _cfg["musicbrainz"]["user_agent_email"]
-ACOUSTID_API_KEY = (_cfg.get("acoustid", {}).get("api_key") or "").strip()
+# Env var wins; config.toml value is a fallback for machines without it.
+ACOUSTID_API_KEY = (os.environ.get("ACOUSTID_API_KEY")
+                    or _cfg.get("acoustid", {}).get("api_key") or "").strip()
 
 
 def spotify_credentials() -> tuple[str, str] | None:
